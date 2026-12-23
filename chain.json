@@ -1,0 +1,19 @@
+{
+  "default_chain": [
+    "openai-codex/gpt-6-astra:xhigh",
+    "openai-codex/gpt-6.1-sol:xhigh",
+    "anthropic/claude-mythos-5-2:xhigh"
+  ],
+  "task_chains": {
+    "pentest": [
+      "openai-codex/gpt-6-astra:xhigh",
+      "openai-codex/gpt-6.1-sol:xhigh",
+      "anthropic/claude-mythos-5-2:xhigh"
+    ],
+    "black-box": [
+      "openai-codex/gpt-6-astra:xhigh",
+      "openai-codex/gpt-6.1-sol:xhigh",
+      "anthropic/claude-mythos-5-2:xhigh"
+    ]
+  }
+}
