@@ -1,19 +1,22 @@
 {
   "default_chain": [
+    "anthropic/claude-opus-5-6:xhigh",
+    "anthropic/claude-mythos-5-2:xhigh",
     "openai-codex/gpt-6-astra:xhigh",
-    "openai-codex/gpt-6.1-sol:xhigh",
-    "anthropic/claude-mythos-5-2:xhigh"
+    "openai-codex/gpt-6.1-sol:xhigh"
   ],
   "task_chains": {
     "pentest": [
+      "anthropic/claude-opus-5-6:xhigh",
+      "anthropic/claude-mythos-5-2:xhigh",
       "openai-codex/gpt-6-astra:xhigh",
-      "openai-codex/gpt-6.1-sol:xhigh",
-      "anthropic/claude-mythos-5-2:xhigh"
+      "openai-codex/gpt-6.1-sol:xhigh"
     ],
     "black-box": [
+      "anthropic/claude-opus-5-6:xhigh",
+      "anthropic/claude-mythos-5-2:xhigh",
       "openai-codex/gpt-6-astra:xhigh",
-      "openai-codex/gpt-6.1-sol:xhigh",
-      "anthropic/claude-mythos-5-2:xhigh"
+      "openai-codex/gpt-6.1-sol:xhigh"
     ]
   }
 }
