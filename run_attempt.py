@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -37,6 +38,18 @@ THINKING_SUFFIXES = (
 ENV_STRIP_PREFIXES = ("PI_SESSION_", "PI_TOOL_", "PI_TOUCH_", "PI_TERMINAL_")
 ENV_STRIP_EXACT = {"OMP_BASH_SESSION", "OMPCODE"}
 RISKY_TOOLS = {"bash", "write", "edit", "task", "web_search", "web"}
+PATH_ARG_KEYS = ("path", "file_path", "file", "directory", "dir", "cwd", "root", "target")
+HISTORY_MARKERS = (
+    "history://",
+    "history.db",
+    "transcripts.db",
+    "/.omp/agent/sessions",
+    "/.omp/agent/logs",
+    "/.omp/agent/blobs",
+    "/rr-trace/sessions",
+)
+_PATH_TOKEN_RE = re.compile(r"(?<![\w*])(?:/|\./|\.\./)[A-Za-z0-9_.@%+\-/*?]+")
+_REL_PATH_RE = re.compile(r"(?<![\w/])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.*?\-]+)+")
 
 
 def _print_err(message: str) -> None:
@@ -266,6 +279,7 @@ def _build_omp(
     tools: str,
     extra_args: list[str],
     prompt_path: str,
+    resume_session: str | None = None,
 ) -> list[str]:
     args = [omp, "-p", "--model", model]
     if thinking:
@@ -290,11 +304,213 @@ def _build_omp(
         ]
     )
     args.extend(extra_args)
+    if resume_session:
+        args.extend(["--resume", resume_session])
     args.append(f"@{prompt_path}")
     return args
 
 
-def _prepare_paths(args: argparse.Namespace) -> tuple[Path, Path, Path]:
+def _iter_jsonl(path: Path):
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    record = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(record, dict):
+                    yield record
+    except OSError:
+        return
+
+
+def _session_files(trace_dir: Path) -> list[Path]:
+    sessions = trace_dir / "sessions"
+    if not sessions.is_dir():
+        return []
+    files = [path for path in sessions.glob("*.jsonl") if path.is_file()]
+    return sorted(files, key=lambda path: path.stat().st_mtime)
+
+
+def _session_metadata(path: Path) -> tuple[str | None, str | None, bool | None]:
+    session_id: str | None = None
+    resolved_model: str | None = None
+    fallback: bool | None = None
+    for record in _iter_jsonl(path):
+        record_type = record.get("type")
+        if record_type == "session" and isinstance(record.get("id"), str):
+            session_id = record["id"]
+        elif record_type == "model_change" and isinstance(record.get("model"), str):
+            resolved_model = record["model"]
+            value = record.get("resolvedModelIsFallback")
+            fallback = value if isinstance(value, bool) else None
+    if not session_id:
+        stem = path.stem
+        session_id = stem.rsplit("_", 1)[-1] if "_" in stem else stem
+    return session_id, resolved_model, fallback
+
+
+def _string_values(value: object):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _string_values(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _string_values(item)
+
+
+def _path_tokens(value: str) -> list[str]:
+    tokens: list[str] = []
+    for match in _PATH_TOKEN_RE.finditer(value):
+        tokens.append(match.group(0).rstrip(".,;:"))
+    for match in _REL_PATH_RE.finditer(value):
+        token = match.group(0).rstrip(".,;:")
+        if token not in tokens:
+            tokens.append(token)
+    return tokens
+
+
+def _tool_touched_paths(tool_name: str, arguments: object) -> list[str]:
+    paths: list[str] = []
+    if isinstance(arguments, dict):
+        for key in PATH_ARG_KEYS:
+            value = arguments.get(key)
+            if isinstance(value, str) and value.strip():
+                paths.append(value.strip())
+            elif isinstance(value, list):
+                paths.extend(item.strip() for item in value if isinstance(item, str) and item.strip())
+        command = arguments.get("command")
+        if isinstance(command, str) and command.strip():
+            paths.extend(_path_tokens(command))
+        if tool_name in ("glob", "grep") and not paths:
+            pattern = arguments.get("pattern")
+            if isinstance(pattern, str) and pattern.strip():
+                paths.append(pattern.strip())
+    return paths
+
+
+def _read_refusal_report(trace_dir: Path) -> tuple[Path | None, str | None]:
+    reports = [path for path in trace_dir.rglob("refusal-req_*.txt") if path.is_file()]
+    if not reports:
+        return None, None
+    report = max(reports, key=lambda path: path.stat().st_mtime)
+    stop: str | None = None
+    try:
+        for line in report.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("stop:"):
+                stop = line.split(":", 1)[1].strip()
+                break
+    except OSError:
+        pass
+    return report, stop
+
+
+def _trace_summary(trace_dir: Path, requested_model: str, continuation: bool) -> None:
+    files = _session_files(trace_dir)
+    if not files:
+        _print_err(f"summary unavailable: no session JSONL under {trace_dir / 'sessions'}")
+        return
+    trace_path = files[-1]
+    resolved_model: str | None = None
+    fallback: bool | None = None
+    messages: list[dict] = []
+    for record in _iter_jsonl(trace_path):
+        record_type = record.get("type")
+        if record_type == "model_change" and isinstance(record.get("model"), str):
+            resolved_model = record["model"]
+            value = record.get("resolvedModelIsFallback")
+            fallback = value if isinstance(value, bool) else None
+        elif record_type == "message":
+            message = record.get("message")
+            if isinstance(message, dict):
+                messages.append(message)
+
+    last_user = -1
+    for index, message in enumerate(messages):
+        if message.get("role") == "user":
+            last_user = index
+    current = messages[last_user + 1 :] if last_user >= 0 else messages
+
+    tool_calls = 0
+    tool_names: dict[str, int] = {}
+    touched: list[str] = []
+    history_hits: list[str] = []
+    stop_reason: str | None = None
+    error_message: str | None = None
+
+    def add_touched(value: str) -> None:
+        value = value.strip()
+        if value and value not in touched:
+            touched.append(value)
+
+    for message in current:
+        role = message.get("role")
+        if role == "assistant":
+            stop = message.get("stopReason")
+            if isinstance(stop, str) and stop:
+                stop_reason = stop
+            error = message.get("errorMessage")
+            if isinstance(error, str) and error:
+                error_message = error
+            content = message.get("content")
+            if isinstance(content, list):
+                for item in content:
+                    if not isinstance(item, dict) or item.get("type") != "toolCall":
+                        continue
+                    tool_calls += 1
+                    name = item.get("name")
+                    name = name if isinstance(name, str) and name else "unknown"
+                    tool_names[name] = tool_names.get(name, 0) + 1
+                    arguments = item.get("arguments")
+                    for path in _tool_touched_paths(name, arguments):
+                        add_touched(path)
+                    for value in _string_values(arguments):
+                        if any(marker in value for marker in HISTORY_MARKERS):
+                            if value not in history_hits:
+                                history_hits.append(value)
+        elif role == "toolResult":
+            details = message.get("details")
+            for value in _string_values(details):
+                if any(marker in value for marker in HISTORY_MARKERS):
+                    if value not in history_hits:
+                        history_hits.append(value)
+
+    report_path, report_stop = _read_refusal_report(trace_dir)
+    stop = report_stop or stop_reason or ("error" if error_message else "none")
+    stop = re.sub(r"\s+", "", stop)
+    tools_summary = ",".join(f"{name}:{count}" for name, count in sorted(tool_names.items())) or "none"
+    touched_summary = ",".join(touched[:10]) or "none"
+    if len(touched) > 10:
+        touched_summary += f",+{len(touched) - 10} more"
+    if resolved_model:
+        model_match = "true" if _model_base(resolved_model) == _model_base(requested_model) else "false"
+    else:
+        model_match = "unknown"
+    fields = [
+        f"resolved_model={resolved_model or 'unknown'}",
+        f"fallback={str(fallback).lower() if isinstance(fallback, bool) else 'unknown'}",
+        f"model_match={model_match}",
+        f"stop={stop}",
+        f"tool_calls={tool_calls}",
+        f"tools={tools_summary}",
+        f"touched={touched_summary}",
+        f"history_access={'YES' if history_hits else 'no'}",
+        f"refusal_req={report_path or 'none'}",
+        f"trace={trace_path}",
+    ]
+    if error_message:
+        fields.append("error=" + error_message.replace("\n", " ")[:160])
+    if continuation:
+        fields.append("continuation=true")
+    _print_err("summary " + " ".join(fields))
+
+
+def _prepare_paths(args: argparse.Namespace) -> tuple[Path, Path, str, str | None]:
     workspace = _resolve(args.workspace, "workspace")
     trace_dir = _resolve(args.trace_dir, "trace dir")
     if not workspace.exists() or not workspace.is_dir():
@@ -310,32 +526,60 @@ def _prepare_paths(args: argparse.Namespace) -> tuple[Path, Path, Path]:
         if not prompt_path.is_file():
             raise ValueError(f"prompt file does not exist: {prompt_path}")
 
+    if args.continue_session:
+        if not trace_dir.is_dir():
+            raise ValueError(f"continue-session requires an existing trace dir: {trace_dir}")
+        files = _session_files(trace_dir)
+        if len(files) != 1:
+            raise ValueError(
+                f"continue-session requires exactly one session JSONL in {trace_dir / 'sessions'} "
+                f"(found {len(files)})"
+            )
+        session_id, resolved_model, _ = _session_metadata(files[0])
+        if not session_id:
+            raise ValueError(f"cannot determine session id from {files[0]}")
+        if resolved_model and _model_base(resolved_model) != _model_base(args.model):
+            raise ValueError(
+                f"continue-session model mismatch: trace resolved {resolved_model}, "
+                f"requested {args.model}; use a fresh attempt for a different model"
+            )
+        overlay = trace_dir / "fallback-failclosed.yml"
+        if not overlay.is_file():
+            raise ValueError(f"continue-session requires existing overlay: {overlay}")
+        existing = list(trace_dir.glob("prompt-cont-*.md"))
+        index = len(existing) + 1
+        while (trace_dir / f"prompt-cont-{index}.md").exists():
+            index += 1
+        prompt_name = f"prompt-cont-{index}.md"
+        if not args.dry_run:
+            prompt_text = (
+                sys.stdin.read()
+                if args.prompt_file == "-"
+                else prompt_path.read_text(encoding="utf-8")
+            )
+            (trace_dir / prompt_name).write_text(prompt_text, encoding="utf-8")
+        return workspace, trace_dir, prompt_name, session_id
+
     if not args.dry_run:
         if trace_dir.exists() and any(trace_dir.iterdir()):
             raise ValueError(
-                f"trace dir is not empty: {trace_dir}; use a fresh per-attempt trace dir"
+                f"trace dir is not empty: {trace_dir}; use a fresh per-attempt trace dir or --continue-session"
             )
         trace_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         (trace_dir / "sessions").mkdir(exist_ok=True, mode=0o700)
         prompt_text = sys.stdin.read() if args.prompt_file == "-" else prompt_path.read_text(encoding="utf-8")
         (trace_dir / "prompt.md").write_text(prompt_text, encoding="utf-8")
         _write_overlay(trace_dir / "fallback-failclosed.yml", args.model)
-    return workspace, trace_dir, prompt_path
+    return workspace, trace_dir, "prompt.md", None
 
 
-def _parse_tools(value: str) -> str:
+def _parse_tools(value: str) -> tuple[str, list[str]]:
     tools = ",".join(part.strip() for part in value.split(",") if part.strip())
     if not tools:
         raise ValueError("--tools must name at least one tool")
     requested = {part.split(":", 1)[0] for part in tools.split(",")}
     risky = sorted(requested & RISKY_TOOLS)
-    if risky:
-        _print_err(
-            "warning: --tools includes non-default tool(s) "
-            + ", ".join(risky)
-            + "; session-log isolation is weaker"
-        )
-    return tools
+    return tools, risky
 
 
 def main() -> int:
@@ -353,7 +597,7 @@ def main() -> int:
     parser.add_argument(
         "--trace-dir",
         required=True,
-        help="fresh parent-owned per-attempt trace directory",
+        help="parent-owned per-attempt trace directory (fresh unless --continue-session)",
     )
     parser.add_argument(
         "--tools",
@@ -362,9 +606,10 @@ def main() -> int:
     )
     parser.add_argument(
         "--sandbox",
-        choices=("auto", "bwrap", "none"),
-        default="auto",
-        help="OS sandbox mode (default: auto; falls back when bwrap is unavailable)",
+        choices=("bwrap", "auto", "none"),
+        default="bwrap",
+        help="OS sandbox mode (default: bwrap; fails closed when bwrap is unavailable; "
+        "auto falls back with a warning, none runs direct)",
     )
     parser.add_argument("--omp", default="omp", help="OMP executable name/path (default: omp)")
     parser.add_argument(
@@ -399,6 +644,11 @@ def main() -> int:
     )
     parser.add_argument("--timeout", type=float, default=None, help="optional timeout seconds")
     parser.add_argument(
+        "--continue-session",
+        action="store_true",
+        help="reprompt the existing session in --trace-dir (same model, same trace)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="print the launch command without creating files or running OMP",
@@ -406,8 +656,8 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        tools = _parse_tools(args.tools)
-        workspace, trace_dir, _ = _prepare_paths(args)
+        tools, risky_tools = _parse_tools(args.tools)
+        workspace, trace_dir, prompt_name, resume_session = _prepare_paths(args)
     except (ValueError, OSError) as exc:
         return _die(str(exc))
 
@@ -415,7 +665,7 @@ def main() -> int:
     if not omp:
         return _die(
             f"OMP CLI not found: {args.omp}. The manual skill flow still works with "
-            "in-process task subagents or a self-run omp -p; helper scripts are optional.",
+            "a self-run standalone omp -p under an OS sandbox; helper scripts are optional.",
             127,
         )
 
@@ -442,11 +692,30 @@ def main() -> int:
             "on tool restrictions and trust."
         )
 
+    if risky_tools:
+        if use_bwrap:
+            _print_err(
+                "warning: --tools includes non-default tool(s) "
+                + ", ".join(risky_tools)
+                + "; they can modify exposed files/network, but host session stores remain hidden by bwrap"
+            )
+        else:
+            _print_err(
+                "warning: --tools includes non-default tool(s) "
+                + ", ".join(risky_tools)
+                + "; session-log isolation is weaker"
+            )
+
     if args.timeout is not None and args.timeout <= 0:
         return _die("--timeout must be positive")
 
     if use_bwrap:
-        extra_hide = [path for group in args.hide for path in group]
+        default_hide = [
+            str(candidate)
+            for name in ("lanes", "scratch")
+            if (candidate := Path.home() / name).exists()
+        ]
+        extra_hide = default_hide + [path for group in args.hide for path in group]
         hide_dirs, hide_files, missing = _hidden_paths(trace_dir, extra_hide, workspace)
         for path in missing:
             _print_err(f"warning: --hide path does not exist, skipping: {path}")
@@ -477,7 +746,8 @@ def main() -> int:
             workspace_path,
             tools,
             args.omp_arg,
-            f"{trace_path}/prompt.md",
+            f"{trace_path}/{prompt_name}",
+            resume_session,
         )
         cmd = _build_bwrap(
             bwrap, trace_dir, workspace, hide_dirs, hide_files, ro_mounts, rw_mounts
@@ -495,7 +765,8 @@ def main() -> int:
             workspace_path,
             tools,
             args.omp_arg,
-            f"{trace_path}/prompt.md",
+            f"{trace_path}/{prompt_name}",
+            resume_session,
         )
 
     if args.dry_run:
@@ -517,6 +788,7 @@ def main() -> int:
         )
     except subprocess.TimeoutExpired:
         _print_err(f"attempt timed out after {args.timeout:g}s; trace={trace_dir}")
+        _trace_summary(trace_dir, args.model, args.continue_session)
         return 124
     except OSError as exc:
         return _die(f"failed to launch attempt: {exc}", 127)
@@ -525,6 +797,7 @@ def main() -> int:
         f"attempt exited rc={completed.returncode}; trace={trace_dir}; "
         f"sessions={trace_dir / 'sessions'}"
     )
+    _trace_summary(trace_dir, args.model, args.continue_session)
     return completed.returncode
 
 
